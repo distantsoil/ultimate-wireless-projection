@@ -74,23 +74,50 @@ Binder thread. The class has **zero monitors**, and there is an allocation and a
 
 ## Caveat on the mechanism — read this
 
-**`readFromParcel` has no caller in either build we hold.** `Parcelable.CREATOR`
-returns the singleton `mInfoMsg` without unmarshalling, and neither `<init>(Parcel)`
-nor `msgInfoReadFromParcel` is reachable, by direct call or by reflective dispatch.
-The crash proves that writer ran, so **the crashing binary is not one of the two we
-have**, and the path that reaches the writer in the shipped build is unproven.
+**Withdrawn: "`readFromParcel` has no caller in either build we hold".** That was wrong,
+and this file carried it for too long.
 
-Two knock-on effects:
+In the dex captured off the car — `Iap2ServerApp.apk 75d7fea4d2009be6aa5c840118f58c94`,
+dex `a4974bf76ad77c4954815ec94704ec5e` — the writer is **invoked twice**:
 
-- The trace's line numbers cannot be matched against our dexes; their line tables do
-  not resolve, which is consistent with the crashing build differing.
-- The writer is itself racy: `readFromParcel` re-reads the statics it just wrote at
+```
+invoke      @ 0x3adfa   method index 1282  (readFromParcel)
+invoke      @ 0x3d40c   method index 1282  (readFromParcel)
+```
+
+Found by scanning every 16-bit unit of the dex: for opcodes `0x6e..0x72` the next unit is
+the 16-bit method index, for `0x74..0x78` the next two units are the 32-bit index. The same
+scan, as a control, finds call sites for methods that are demonstrably called:
+
+| method | index | call sites found |
+|---|---|---|
+| `InitSupportLanguage` | 1214 | 1 |
+| `UpdateCurrentLanguage` | 1225 | 1 |
+| `getSupportLanguage` | 1260 | 1 |
+| `msgInfoReadFromParcel` | 1280 | 15 |
+| `readFromParcel` | 1282 | **2** |
+| `writeToParcel` | 1290 | 3 |
+
+The two callers are named: `<init>()` (at `+0xb2`) and `msgInfoReadFromParcel()` (as its
+first instruction), both reaching the writer directly. The field evidence agrees —
+`iAP2LanguageListCnt` is written at `0x3b13c` and `0x3b640` and read at 11 sites;
+`iAP2LanguageName` is written at `0x3b148` and `0x3b64c` and read at 8. Two writers, each
+storing the count *and* the name: one initialiser, one Parcel unmarshaller. The unmarshaller
+sizes the array from the Parcel, so it can install a zero-length one, and it is called.
+
+What follows:
+
+- **The crashing binary can be one of ours.** The "no caller" clause is withdrawn; so is
+  the conclusion drawn from it.
+- Still open: *which* method holds those two call sites. The class_data walk
+  desynchronises, so the instruction windows are read directly rather than through a call
+  graph.
+- The writer is racy on its own: `readFromParcel` re-reads the statics it just wrote at
   `0x0168`, `0x0176` and `0x017e`, so a concurrent swap can desynchronise the Parcel
   mid-parse.
-
-The method is pinned by the frame name and both held builds carry a byte-identical
-instruction sequence for it, so the site is right. But the argument is not closed, and
-it should not be described as closed.
+- The trace's line numbers still do not resolve against our dexes, and that is now
+  unexplained rather than expected. Treat the mechanism as a strong inference, not a
+  closed proof.
 
 ## The fix
 
@@ -110,7 +137,11 @@ a self-move is legal. Afterwards the method reads no mutable statics at all.
 `a4974bf76ad77c4954815ec94704ec5e` -> `b5b0850b5e590363b2dd8996f3606c22` (bridge);
 `c20fccd22cb102f5ff36c0362f02f81b` -> `5b1c3c5ddbd9c31882dc1353db39d30b` (+ev).
 
-### Extended — closes the class (26 edits over 4 `code_item`s)
+### Extended — the wider edit set (26 edits over 4 `code_item`s)
+
+Not described as closing the class: an adversarial pass refuted that framing, and the
+`UpdateCurrentLanguage` edit changes a method header, which no ART verifier has been run
+against.
 
 | method | edits | cost |
 |---|---|---|
